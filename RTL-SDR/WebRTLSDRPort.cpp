@@ -192,10 +192,12 @@ int WebRTLSDR_EnterDirectSampling(RTL2832Device &dev, int method, bool closeR8xx
  *   - The IF frequency (L351-L354) is set by the next tune, in
  *     RTL2832Device::setCenterFrequency().
  *   - Does not touch the RTL2832's AGC (L359), see above.
- *   - The caller re-applies the gain (L360). */
+ *   - The caller re-applies the gain (L360).
+ *   - Also handles RTL2832Device's R828S type, an R820T-compatible tuner. */
 int WebRTLSDR_LeaveDirectSampling(RTL2832Device &dev)
 {
-    if (dev._tunerType == TunerType::r820t || dev._tunerType == TunerType::r828d) {
+    if (dev._tunerType == TunerType::r820t || dev._tunerType == TunerType::r828d ||
+        dev._tunerType == TunerType::r828s) {
         if (auto r = dev.initTuner(); !r)
             return WebRTLSDR_Fail("tuner init", r.error());
         if (WebRTLSDR_SetDemodReg(dev, 1, 0xb1, 0x1a) != 0 ||     /* RTL2832Device: low-IF */

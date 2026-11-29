@@ -24,7 +24,8 @@ a built-in FM radio.
 ## Features
 
 - Tuners: R820T / R820T2 / R860, R828D (including the RTL-SDR Blog V4 with
-  its HF upconverter) and E4000. FC0012, FC0013 and FC2580 are not supported.
+  its HF upconverter), R828S (RTL-SDR Blog V4L, including its HF
+  upconverter) and E4000. FC0012, FC0013 and FC2580 are not supported.
 - Bias tee, direct sampling (I or Q branch) and frequency correction for
   both the sample clock and the tuner.
 - USB control transfers and asynchronous bulk IQ streaming via
@@ -253,6 +254,13 @@ through `RTL2832Device`'s public register access functions. All of that code
 is in `WebRTLSDRPort.cpp`; each function there links to the exact webrtlsdr
 lines it comes from and lists what was changed.
 
+RTL-SDR Blog V4L (R828S) support is written for this project, clean-room:
+from the vendor's datasheet and measurements on the device, without
+`librtlsdr` or the rtl-sdr-blog fork. The R828S answers like an R820T, so
+`RTL2832Radio.cpp` recognises the board by its USB strings and switches
+`RTL2832Device` to its R828S tuner type, then handles the diplexer input and
+the HF upconverter itself.
+
 The IQ stream does not go through `RTL2832Device`: the dext keeps 32 bulk-IN
 transfers of 32 KiB in flight with `IOUSBHostPipe::AsyncIO` and copies each
 completion into the ring buffer. Buffers and `OSAction`s live from `Start` to
@@ -303,6 +311,10 @@ tuners do not support it. Same behaviour as upstream `rtl_tcp`.
   block reconnects.
 - RTL-SDR Blog V4 detection (via the USB manufacturer / product strings) is
   implemented but not yet verified on V4 hardware.
+- RTL-SDR Blog V4L: PLL lock, VHF/UHF, HF through the upconverter, gain and
+  direct sampling verified with the dext's driver code on a Mac, FM reception
+  on an iPad; the bias tee is not verified yet. The switch between the HF and the VHF/UHF path is at
+  28.8 MHz, as the datasheet's upconverter LO suggests.
 - The tuner's IF filter stays at the width `RTL2832Device` sets up; tuner
   bandwidth requests are accepted but have no effect.
 - The dext cannot write files (DriverKit sandbox). Any IQ recording feature

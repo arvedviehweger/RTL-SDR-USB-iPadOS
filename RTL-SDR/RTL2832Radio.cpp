@@ -20,11 +20,15 @@
 //      mode register values and the return codes. These are numbers and
 //      behaviour clients rely on; no librtlsdr code is used.
 //    * Everything else - the command mapping, frequency correction of the
-//      tuner, the state handling - is written for this project.
+//      tuner, the state handling, the RTL-SDR Blog V4L (R828S) support - is
+//      written for this project. The V4L support was written clean-room from
+//      the vendor's datasheet and measurements on the device; see "RTL-SDR
+//      Blog V4L" below.
 //
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #include <new>
 #include <os/log.h>
 
@@ -58,6 +62,8 @@ static const int kE4000Gains[] = {
 struct RTL2832Radio {
     RTL2832Device dev;
     bool          blogV4          = false;  /* RTL-SDR Blog V4 (R828D)       */
+    bool          blogV4L         = false;  /* RTL-SDR Blog V4L (R828S)      */
+    int           v4lPath         = -1;     /* V4L input path, -1: not set   */
     uint64_t      centerFreq      = 0;      /* last tuned frequency, 0: none */
     uint32_t      sampleRate      = 0;
     int           ppm             = 0;
@@ -80,7 +86,8 @@ static int RTL2832Radio_Fail(const char *what, const std::string &error)
 
 static bool RTL2832Radio_IsR82xx(const RTL2832Radio *r)
 {
-    return r->dev._tunerType == TunerType::r820t || r->dev._tunerType == TunerType::r828d;
+    return r->dev._tunerType == TunerType::r820t || r->dev._tunerType == TunerType::r828d ||
+           r->dev._tunerType == TunerType::r828s;
 }
 
 /* The tuner PLL and the demodulator's NCO run from one crystal, which is off
@@ -100,6 +107,75 @@ static int RTL2832Radio_ApplyGain(RTL2832Radio *r)
         if (auto res = r->dev.setGainMode(true); !res)
             return RTL2832Radio_Fail("set auto gain", res.error());
     }
+    return 0;
+}
+
+/* ===========================================================================
+ * MARK: - RTL-SDR Blog V4L
+ *
+ * Written clean-room, without librtlsdr, the rtl-sdr-blog fork or any other
+ * driver that supports this board. Sources:
+ *   [DS] RTL-SDR Blog V4L Datasheet V1.0 (rtl-sdr.com): R828S tuner,
+ *        500 kHz - 1.766 GHz, HF through an upconverter with a 28.8 MHz LO,
+ *        diplexer front end.
+ *   [M]  Measurements on a V4L (USB "RTLSDRBlog" / "Blog V4L") on 2026-11-29
+ *        with an antenna attached:
+ *        - the R828S answers on I2C like an R820T; with the R820T's VCO
+ *          power reference 2 its PLL fails to lock on most frequencies,
+ *          with reference 1 (TunerType::r828s) it locks on all tested;
+ *        - the air input (R5[6:5] = 0, R6[3] = 0) carries VHF and UHF, the
+ *          cable 1 and 2 inputs carry nothing there;
+ *        - HF arrives on cable 1 (R5[6:5] = 3, R6[3] = 0) only while GPIO5
+ *          is 0, tuned to f + 28.8 MHz: noise floor 5-9 dB up, AM carriers
+ *          on the 5 kHz raster, the upconverter LO at "0 Hz";
+ *        - above HF, GPIO5 = 1 makes no difference to signals and lowers
+ *          the 57.6 MHz clock line by 4 dB, so the upconverter is off there.
+ * The input encodings tried (air: R5[6:5] = 0, R6[3] = 0; cable 1:
+ * R5[6:5] = 3, R6[3] = 0; cable 2: R5[6:5] = 1, R6[3] = 1) are the ones of
+ * the ported WebRTLSDR_R828DSelectInput() (webrtlsdr, Apache-2.0); the
+ * measurements decided which of them the V4L uses. The GPIO helpers come
+ * from WebRTLSDRPort.cpp.
+ * ======================================================================== */
+
+/* [DS] upconverter LO; HF below it goes through the upconverter. */
+#define RTL2832RADIO_V4L_UPCONVERTER_LO  28800000u
+
+enum { kV4LPathHF = 0, kV4LPathAir = 1 };
+
+/* USB strings of the board [M]. */
+static bool RTL2832Radio_IsBlogV4L(const char *manufacturer, const char *product)
+{
+    return strcmp(manufacturer, "RTLSDRBlog") == 0 && strcmp(product, "Blog V4L") == 0;
+}
+
+static uint64_t RTL2832Radio_V4LUpconvert(const RTL2832Radio *r, uint64_t freq)
+{
+    return (r->blogV4L && freq < RTL2832RADIO_V4L_UPCONVERTER_LO) ? RTL2832RADIO_V4L_UPCONVERTER_LO : 0;
+}
+
+/* Selects the input path for `freq` [M]. RTL2832Device's tuning leaves
+ * R5/R6 alone, so the path is only written when it changes; a tuner init
+ * resets it (v4lPath = -1). */
+static int RTL2832Radio_V4LSelectPath(RTL2832Radio *r, uint64_t freq)
+{
+    int path = freq < RTL2832RADIO_V4L_UPCONVERTER_LO ? kV4LPathHF : kV4LPathAir;
+    if (path == r->v4lPath)
+        return 0;
+    {
+        auto gate = r->dev.i2cGate();
+        if (!gate)
+            return RTL2832Radio_Fail("V4L input: open I2C", gate.error());
+        /* R6[3] cable 2 off; R5[6:5] cable 1 on for HF, off for air */
+        if (auto res = r->dev.writeTunerRegMask(0x06, 0x00, 0x08); !res)
+            return RTL2832Radio_Fail("V4L input", res.error());
+        if (auto res = r->dev.writeTunerRegMask(0x05, path == kV4LPathHF ? 0x60 : 0x00, 0x60); !res)
+            return RTL2832Radio_Fail("V4L input", res.error());
+    }
+    /* GPIO5 is no output at open [M]; 0 switches the upconverter in */
+    if (WebRTLSDR_SetGpioOutput(r->dev, 5) != 0 ||
+        WebRTLSDR_SetGpioBit(r->dev, 5, path == kV4LPathHF ? 0 : 1) != 0)
+        return -1;
+    r->v4lPath = path;
     return 0;
 }
 
@@ -129,6 +205,20 @@ int RTL2832Radio_Open(RTL2832Radio **radio)
     if (r->blogV4)
         os_log(OS_LOG_DEFAULT, "[rtl2832] RTL-SDR Blog V4: HF upconverter enabled below 28.8 MHz");
 
+    /* The V4L's R828S was detected as an R820T. Its PLL needs the R828S
+     * reference, also for the filter calibration of the tuner init. */
+    r->blogV4L = r->dev._tunerType == TunerType::r820t &&
+                 RTL2832Radio_IsBlogV4L(manufacturer, product);
+    if (r->blogV4L) {
+        r->dev._tunerType = TunerType::r828s;
+        if (auto res = r->dev.initTuner(); !res) {
+            RTL2832Radio_Fail("R828S tuner init", res.error());
+            delete r;
+            return -1;
+        }
+        os_log(OS_LOG_DEFAULT, "[rtl2832] RTL-SDR Blog V4L: R828S, HF upconverter enabled below 28.8 MHz");
+    }
+
     if (RTL2832Radio_ApplyGain(r) != 0 ||
         RTL2832Radio_SetSampleRate(r, RTL2832RADIO_DEFAULT_RATE) != 0) {
         delete r;
@@ -153,7 +243,8 @@ int RTL2832Radio_SetCenterFreq(RTL2832Radio *r, uint64_t freq)
         if (WebRTLSDR_SetIfFrequency(r->dev, RTL2832Radio_Corrected(r, freq)) != 0)
             return -1;
     } else {
-        uint64_t tunerFreq = freq + WebRTLSDR_R828DUpconvert(r->blogV4, freq);
+        uint64_t tunerFreq = freq + WebRTLSDR_R828DUpconvert(r->blogV4, freq) +
+                             RTL2832Radio_V4LUpconvert(r, freq);
         double programmed = RTL2832Radio_Corrected(r, tunerFreq);
 
         if (auto res = r->dev.setCenterFrequency(programmed); !res)
@@ -168,6 +259,8 @@ int RTL2832Radio_SetCenterFreq(RTL2832Radio *r, uint64_t freq)
             if (WebRTLSDR_R828DSelectInput(r->dev, r->blogV4, freq, &r->r828dInput) != 0)
                 return -1;
         }
+        if (r->blogV4L && RTL2832Radio_V4LSelectPath(r, freq) != 0)
+            return -1;
     }
     r->centerFreq = freq;
     return 0;
@@ -282,6 +375,7 @@ int RTL2832Radio_SetDirectSampling(RTL2832Radio *r, int mode)
             return -1;
         r->directSampling = 0;
         r->r828dInput = -1;             /* the tuner init reset the input */
+        r->v4lPath = -1;
         if (RTL2832Radio_ApplyGain(r) != 0)
             return -1;
     }
@@ -317,6 +411,8 @@ uint32_t RTL2832Radio_GetTunerType(const RTL2832Radio *r)
     case TunerType::e4000: return kRTL2832TunerE4000;
     case TunerType::r820t: return kRTL2832TunerR820T;
     case TunerType::r828d: return kRTL2832TunerR828D;
+    /* no rtlsdr_tuner value of its own; same gain steps as the R820T */
+    case TunerType::r828s: return kRTL2832TunerR820T;
     default:               return kRTL2832TunerUnknown;
     }
 }

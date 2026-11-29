@@ -99,7 +99,7 @@ nonisolated final class RTLSDRClient {
     func summary() -> ReceiverSummary? {
         guard let info = deviceInfo() else { return nil }
         return ReceiverSummary(name: RTLSDRClient.deviceName(info),
-                               tuner: RTLSDRClient.tunerName(info.tunerType),
+                               tuner: RTLSDRClient.tunerName(info),
                                driverVersion: RTLSDRClient.cString(info.dextVersion))
     }
 
@@ -247,7 +247,7 @@ nonisolated final class RTLSDRClient {
         if let info = deviceInfo() {
             log("✓ GetDeviceInfo:")
             let name = RTLSDRClient.deviceName(info)
-            let tuner = RTLSDRClient.tunerName(info.tunerType)
+            let tuner = RTLSDRClient.tunerName(info)
             log("    device=\(name.isEmpty ? "unknown" : name)")
             log("    valid=\(info.valid)   tuner=\(tuner)")
             log("    sampleRate=\(info.sampleRate) Hz   streaming=\(info.streaming)")
@@ -347,6 +347,17 @@ nonisolated final class RTLSDRClient {
             log("  ✗ \(name)  (kr=0x\(String(format: "%08X", UInt32(bitPattern: kr))))")
         }
         return kr == 0
+    }
+
+    /// The RTL-SDR Blog V4L's R828S answers like an R820T, and the dext
+    /// reports it as type 5 so rtl_tcp clients use the R820T gain table.
+    /// The board is recognised by the same USB strings as in RTL2832Radio.cpp.
+    private static func tunerName(_ info: RTLSDRDeviceInfo) -> String {
+        if info.tunerType == 5 && cString(info.manufacturer) == "RTLSDRBlog"
+            && cString(info.product) == "Blog V4L" {
+            return "Rafael Micro R828S"
+        }
+        return tunerName(info.tunerType)
     }
 
     private static func tunerName(_ t: UInt32) -> String {
